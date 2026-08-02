@@ -1,10 +1,10 @@
 [package]
-name = "pingora-pool"
-version = "0.8.0"
+name = "quixotic-plecostomus-pool"
+version = "0.8.2"
 authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
-repository = "https://github.com/cloudflare/pingora"
+repository = "https://github.com/praxis-proxy/pingora"
 categories = ["network-programming"]
 keywords = ["async", "pooling", "pingora"]
 description = """
@@ -18,12 +18,20 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { workspace = true, features = ["sync", "io-util"] }
-thread_local = "1.0"
 lru = { workspace = true }
 log = { workspace = true }
 parking_lot = "0.12"
+dashmap = "5"
 crossbeam-queue = "0.3"
-pingora-timeout = { version = "0.8.0", path = "../pingora-timeout" }
+futures = { workspace = true }
+pingora-timeout = { version = "0.8.2", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
 
 [dev-dependencies]
 tokio-test = "0.4"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "connection_pool"
+harness = false

@@ -1,10 +1,10 @@
 [package]
-name = "pingora"
-version = "0.8.0"
+name = "quixotic-plecostomus"
+version = "0.8.2"
 authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
-repository = "https://github.com/cloudflare/pingora"
+repository = "https://github.com/praxis-proxy/pingora"
 description = """
 A framework to build fast, reliable and programmable networked systems at Internet scale.
 """
@@ -22,12 +22,12 @@ features = ["document-features"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-pingora-core = { version = "0.8.0", path = "../pingora-core", default-features = false }
-pingora-http = { version = "0.8.0", path = "../pingora-http" }
-pingora-timeout = { version = "0.8.0", path = "../pingora-timeout" }
-pingora-load-balancing = { version = "0.8.0", path = "../pingora-load-balancing", optional = true, default-features = false }
-pingora-proxy = { version = "0.8.0", path = "../pingora-proxy", optional = true, default-features = false }
-pingora-cache = { version = "0.8.0", path = "../pingora-cache", optional = true, default-features = false }
+pingora-core = { version = "0.8.2", path = "../pingora-core", default-features = false, package = "quixotic-plecostomus-core" }
+pingora-http = { version = "0.8.2", path = "../pingora-http", package = "quixotic-plecostomus-http" }
+pingora-timeout = { version = "0.8.2", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
+pingora-load-balancing = { version = "0.8.2", path = "../pingora-load-balancing", optional = true, default-features = false, package = "quixotic-plecostomus-load-balancing" }
+pingora-proxy = { version = "0.8.2", path = "../pingora-proxy", optional = true, default-features = false, package = "quixotic-plecostomus-proxy" }
+pingora-cache = { version = "0.8.2", path = "../pingora-cache", optional = true, default-features = false, package = "quixotic-plecostomus-cache" }
 
 
 # Only used for documenting features, but doesn't work in any other dependency 
@@ -45,7 +45,7 @@ http-body-util = "0.1"
 async-trait = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
-pingora-prometheus = { version = "0.8.0", path = "../pingora-prometheus" }
+pingora-prometheus = { version = "0.8.2", path = "../pingora-prometheus", package = "quixotic-plecostomus-prometheus" }
 prometheus = "0.14"
 once_cell = { workspace = true }
 bytes = { workspace = true }
@@ -130,6 +130,17 @@ time = []
 ## Enable sentry for error notifications
 sentry = ["pingora-core/sentry"]
 
+## Enable dial9 Tokio runtime telemetry configuration.
+##
+## Requires building with `--cfg tokio_unstable`.
+dial9 = ["pingora-core/dial9"]
+
+## Enable dial9 S3-compatible trace segment upload support.
+dial9-worker-s3 = ["dial9", "pingora-core/dial9-worker-s3"]
+
+## Enable dial9 CPU profiling support.
+dial9-cpu-profiling = ["dial9", "pingora-core/dial9-cpu-profiling"]
+
 ## Enable upstream modules: the `adjust_upstream_modules` callback, the
 ## `upstream_modules_ctx` on Session, and `init_upstream_modules` on ProxyHttp.
 ##
@@ -147,7 +158,7 @@ connection_filter = [
 # These features are intentionally not documented
 openssl_derived = ["any_tls"]
 any_tls = []
-patched_http1 = ["pingora-core/patched_http1"]
+patched_http1 = ["pingora-core/patched_http1", "pingora-proxy?/patched_http1"]
 document-features = [
     "dep:document-features",
     "proxy",
@@ -155,6 +166,9 @@ document-features = [
     "cache",
     "time",
     "sentry",
+    "dial9",
+    "dial9-worker-s3",
+    "dial9-cpu-profiling",
     "connection_filter"
 ]
 trace = ["pingora-cache?/trace", "pingora-proxy?/trace"]
