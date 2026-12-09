@@ -1,6 +1,6 @@
 [package]
 name = "quixotic-plecostomus-openssl"
-version = "0.8.2"
+version = "0.11.4"
 authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
@@ -18,9 +18,9 @@ path = "src/lib.rs"
 
 [dependencies]
 openssl-sys = "0.9"
-openssl = { version = "0.10.72", features = ["vendored"] }
+openssl = { version = "0.10.81", features = ["vendored"] }
 tokio-openssl = { version = "0.6" }
-libc = "0.2.70"
+libc = "0.2.189"
 foreign-types = { version = "0.3"}
 
 [dev-dependencies]

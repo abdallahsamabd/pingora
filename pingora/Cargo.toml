@@ -1,6 +1,6 @@
 [package]
 name = "quixotic-plecostomus"
-version = "0.8.2"
+version = "0.11.4"
 authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
@@ -22,30 +22,30 @@ features = ["document-features"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-pingora-core = { version = "0.8.2", path = "../pingora-core", default-features = false, package = "quixotic-plecostomus-core" }
-pingora-http = { version = "0.8.2", path = "../pingora-http", package = "quixotic-plecostomus-http" }
-pingora-timeout = { version = "0.8.2", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
-pingora-load-balancing = { version = "0.8.2", path = "../pingora-load-balancing", optional = true, default-features = false, package = "quixotic-plecostomus-load-balancing" }
-pingora-proxy = { version = "0.8.2", path = "../pingora-proxy", optional = true, default-features = false, package = "quixotic-plecostomus-proxy" }
-pingora-cache = { version = "0.8.2", path = "../pingora-cache", optional = true, default-features = false, package = "quixotic-plecostomus-cache" }
+pingora-core = { version = "0.11.4", path = "../pingora-core", default-features = false, package = "quixotic-plecostomus-core" }
+pingora-http = { version = "0.11.4", path = "../pingora-http", package = "quixotic-plecostomus-http" }
+pingora-timeout = { version = "0.11.4", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
+pingora-load-balancing = { version = "0.11.4", path = "../pingora-load-balancing", optional = true, default-features = false, package = "quixotic-plecostomus-load-balancing" }
+pingora-proxy = { version = "0.11.4", path = "../pingora-proxy", optional = true, default-features = false, package = "quixotic-plecostomus-proxy" }
+pingora-cache = { version = "0.11.4", path = "../pingora-cache", optional = true, default-features = false, package = "quixotic-plecostomus-cache" }
 
 
 # Only used for documenting features, but doesn't work in any other dependency 
 # group :(
-document-features = { version = "0.2.10", optional = true }
+document-features = { version = "0.2.12", optional = true }
 
 [dev-dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 env_logger = "0.11"
 reqwest = { version = "0.12", features = ["rustls-tls", "http2"], default-features = false }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
 async-trait = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
-pingora-prometheus = { version = "0.8.2", path = "../pingora-prometheus", package = "quixotic-plecostomus-prometheus" }
+pingora-prometheus = { version = "0.11.4", path = "../pingora-prometheus", package = "quixotic-plecostomus-prometheus" }
 prometheus = "0.14"
 once_cell = { workspace = true }
 bytes = { workspace = true }
@@ -53,7 +53,8 @@ regex = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 hyperlocal = "0.9"
-jemallocator = "0.5"
+# Match foundations' allocator so workspace all-features tests link one jemalloc.
+jemallocator = { package = "tikv-jemallocator", version = "0.6" }
 
 [features]
 default = []

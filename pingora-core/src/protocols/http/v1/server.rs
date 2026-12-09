@@ -35,7 +35,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::body::{BodyReader, BodyWriter};
 use super::common::*;
 use super::header::HeaderWriter;
-use crate::protocols::http::{body_buffer::FixedBuffer, date, HttpTask, ReusableHttpStream};
+use crate::protocols::http::{
+    authority::validate_request_authority, body_buffer::FixedBuffer, date, HttpTask,
+    ReusableHttpStream,
+};
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::utils::{BufRef, KVRef};
 
@@ -79,8 +82,9 @@ pub struct HttpSession {
     buf: Bytes,
     /// A slice reference to `buf` which points to the exact range of request header
     raw_header: Option<BufRef>,
-    /// A slice reference to `buf` which points to the range of a portion of request body if any
-    preread_body: Option<BufRef>,
+    /// Request bytes read beyond the header, owned separately so they can move through the body
+    /// reader and into the next pipelined session without copying.
+    preread_body: Option<BytesMut>,
     /// A state machine to track how to read the request body
     body_reader: BodyReader,
     /// A state machine to track how to write the response body
@@ -154,6 +158,12 @@ pub struct HttpSession {
     /// [`super::super::HttpPersistentSettings`] into the next session.
     /// Scoped narrowly so it cannot affect FIN / `abort_on_close` semantics.
     pipelined_idle_bytes_stashed: bool,
+    /// Set once the idle branch of [`Self::read_body_or_idle`] has read tunnel
+    /// bytes a client sent after a CONNECT head but before the response, and
+    /// pushed them onto the body reader's overread surface. A 2xx serves them
+    /// first as tunnel data; until then, further idle polls return pending
+    /// rather than reading more, so the client's flow control is kept.
+    connect_early_bytes_stashed: bool,
 }
 
 impl HttpSession {
@@ -202,6 +212,7 @@ impl HttpSession {
             pipelining_enabled: false,
             pipelined_prefix: None,
             pipelined_idle_bytes_stashed: false,
+            connect_early_bytes_stashed: false,
         }
     }
 
@@ -275,8 +286,16 @@ impl HttpSession {
         const MAX_ERR_BUF_LEN: usize = 2048;
 
         self.buf.clear();
-        let mut buf = BytesMut::with_capacity(INIT_HEADER_BUF_SIZE);
-        let mut already_read: usize = 0;
+        // Account parsing a fully buffered request against Tokio's cooperative task budget. Do
+        // this before taking the prefix so cancellation cannot discard bytes between sessions.
+        if self
+            .pipelined_prefix
+            .as_ref()
+            .is_some_and(|prefix| !prefix.is_empty())
+        {
+            tokio::task::consume_budget().await;
+        }
+
         // If the caller (e.g. the proxy layer completing a pipelined request on
         // a reused keep-alive connection) handed us bytes that were read past
         // the end of the previous request's body, pre-fill our parse buffer so
@@ -284,17 +303,14 @@ impl HttpSession {
         // below tries to parse first when we already have pipelined bytes —
         // a pipelined prefix can contain a complete request header, in which
         // case we must NOT issue another stream read (which would block).
-        let mut skip_next_read = false;
-        if let Some(prefix) = self
+        let mut buf = self
             .pipelined_prefix
             .take()
             .filter(|prefix| !prefix.is_empty())
-        {
-            buf.reserve(prefix.len());
-            buf.extend_from_slice(&prefix);
-            already_read = prefix.len();
-            skip_next_read = true;
-        }
+            .unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
+        let mut already_read = buf.len();
+        let mut skip_next_read = already_read != 0;
+        let mut detached_suffix = None;
         loop {
             if already_read > MAX_HEADER_SIZE {
                 /* NOTE: this check only blocks second read. The first large read is allowed
@@ -328,7 +344,6 @@ impl HttpSession {
                 match parsed {
                     HeaderParseState::Complete(s) => {
                         self.raw_header = Some(BufRef(0, s));
-                        self.preread_body = Some(BufRef(s, already_read));
 
                         // We have the header name and values we parsed to be just 0 copy Bytes
                         // referencing the original buf. That requires we convert the buf from
@@ -354,6 +369,24 @@ impl HttpSession {
                             _ => Version::HTTP_09,
                         });
 
+                        // Detach bytes beyond the header in O(1). Keeping them as owned BytesMut
+                        // allows body parsing and subsequent pipelined sessions to continue
+                        // splitting the same allocation instead of copying the shrinking suffix.
+                        let preread_body = if s == buf.len() {
+                            // Keep the common no-body/no-overread path on BytesMut's Vec-backed
+                            // representation. split_off() would promote it to shared storage.
+                            detached_suffix.take().unwrap_or_default()
+                        } else {
+                            let mut rest = buf.split_off(s);
+                            if let Some(suffix) = detached_suffix.take() {
+                                // The URI-escape path below detaches everything past the first
+                                // CRLFCRLF, but httparse also accepts bare LF line endings, so the
+                                // header can end before that. Stitch the leftover bytes back in
+                                // front of the suffix instead of dropping them.
+                                rest.unsplit(suffix);
+                            }
+                            rest
+                        };
                         let buf = buf.freeze();
 
                         for header in header_refs {
@@ -388,10 +421,12 @@ impl HttpSession {
                         }
 
                         self.buf = buf;
+                        self.preread_body = Some(preread_body);
                         self.request_header = Some(request_header);
 
                         self.body_reader.reinit();
                         self.pipelined_idle_bytes_stashed = false;
+                        self.connect_early_bytes_stashed = false;
                         self.response_written = None;
                         self.respect_keepalive();
 
@@ -408,6 +443,19 @@ impl HttpSession {
                     }
                     HeaderParseState::Invalid(e) => match e {
                         httparse::Error::Token | httparse::Error::Version => {
+                            // URI escaping rebuilds the current header. Detach any request body or
+                            // pipelined suffix first so normalization never copies queued requests.
+                            // `separator_start` is the index of the blank line itself, so the
+                            // header ends just past it.
+                            if detached_suffix.is_none() {
+                                if let Some(header_end) =
+                                    buf.find(HEADER_SECTION_END).map(|separator_start| {
+                                        separator_start + HEADER_SECTION_END.len()
+                                    })
+                                {
+                                    detached_suffix = Some(buf.split_off(header_end));
+                                }
+                            }
                             // try to escape URI
                             if let Some(new_buf) = escape_illegal_request_line(&buf) {
                                 buf = new_buf;
@@ -444,8 +492,14 @@ impl HttpSession {
     pub fn validate_request(&self) -> Result<()> {
         let req_header = self.req_header();
 
-        // ad-hoc checks
-        super::common::check_dup_content_length(&req_header.headers)?;
+        // Reject an ambiguous authority before anything routes on it.
+        validate_request_authority(req_header)?;
+
+        // Validate/reconcile Content-Length per RFC 9110 section 8.6 (hyper
+        // parity): identical duplicates and comma-combined identical values are
+        // accepted and collapsed; differing or unparseable values are rejected.
+        // This is a no-op when Transfer-Encoding is present (TE overrides CL).
+        super::common::validate_content_length(&req_header.headers)?;
 
         if req_header.headers.contains_key(TRANSFER_ENCODING) {
             // Per [RFC 9112 Section 6.1-16](https://datatracker.ietf.org/doc/html/rfc9112#section-6.1-16),
@@ -463,8 +517,6 @@ impl HttpSession {
                 return Error::e_explain(InvalidHTTPHeader, "non-chunked final Transfer-Encoding");
             }
         }
-        // validate content-length value if present to avoid ambiguous framing
-        self.get_content_length()?;
 
         Ok(())
     }
@@ -649,12 +701,24 @@ impl HttpSession {
         }
     }
 
-    /// Was this request successfully turned into an upgraded connection?
+    /// Whether this request switched protocols through an Upgrade handshake
+    /// or established a tunnel through a successful CONNECT response.
     ///
-    /// Both the request had to have been an `Upgrade` request
-    /// and the response had to have been a `101 Switching Protocols`.
+    /// Either the request was an `Upgrade` request answered with
+    /// `101 Switching Protocols`, or it was a `CONNECT` answered with a 2xx
+    /// (RFC 9110 section 9.3.6). Either way the rest of the connection is raw
+    /// bytes.
     pub fn was_upgraded(&self) -> bool {
         self.upgraded
+    }
+
+    /// Whether this response establishes a CONNECT tunnel: the request was
+    /// `CONNECT` and the response status is 2xx. RFC 9110 section 9.3.6:
+    /// "Any 2xx (Successful) response indicates that the sender (and all
+    /// inbound proxies) will switch to tunnel mode immediately after the
+    /// response header section."
+    pub fn is_connect_tunnel_resp(&self, header: &ResponseHeader) -> bool {
+        self.get_method() == Some(&Method::CONNECT) && header.status.is_success()
     }
 
     fn set_keepalive(&mut self, seconds: Option<u64>) {
@@ -799,6 +863,28 @@ impl HttpSession {
             self.set_keepalive(None);
         }
 
+        // A 2xx response to CONNECT establishes a tunnel; the connection
+        // must not be reused after the tunnel ends. Set this before the
+        // Connection header value is chosen below so the response is sent
+        // with `Connection: close`.
+        if self.is_connect_tunnel_resp(header) {
+            // RFC 9110 section 9.3.6: "A server MUST NOT send any
+            // Transfer-Encoding or Content-Length header fields in a 2xx
+            // (Successful) response to CONNECT." A proxied upstream response
+            // can carry either, and the proxy adds `Transfer-Encoding: chunked`
+            // to responses without framing. Removing Content-Length also means
+            // the head is flushed below: the close-delimited tunnel writer
+            // never reports finished(), so nothing else would flush it.
+            header.remove_header(&TRANSFER_ENCODING);
+            header.remove_header(&CONTENT_LENGTH);
+            self.set_keepalive(None);
+        } else if self.get_method() == Some(&Method::CONNECT) && !header.status.is_informational() {
+            // A refused CONNECT closes the connection. Bytes the client sent
+            // after the head are tunnel data even when they shared its read,
+            // so they must never be reused as a pipelined next request.
+            self.set_keepalive(None);
+        }
+
         // no need to add these headers to 1xx responses
         if !header.status.is_informational() && self.update_resp_headers {
             /* update headers */
@@ -821,8 +907,21 @@ impl HttpSession {
         // Allow informational header (excluding 101) to pass through without affecting the state
         // of the request
         if header.status == 101 || !header.status.is_informational() {
-            // reset request body to done for incomplete upgrade handshakes
-            if let Some(upgrade_ok) = self.is_upgrade(header) {
+            if self.is_connect_tunnel_resp(header) {
+                debug!("ok connect tunnel");
+                self.upgraded = true;
+                // Everything after the CONNECT head is raw tunnel data, not
+                // framed body (RFC 9110 section 9.3.6). Mirror the upgrade
+                // handshake so the reader serves any pipelined preread
+                // bytes first, then passes through until the close.
+                if self.body_reader.need_init() {
+                    self.init_body_reader();
+                } else {
+                    // already initialized as a framed (empty) body:
+                    // reinterpret the rest of the stream as a tunnel
+                    self.body_reader.convert_to_close_delimited();
+                }
+            } else if let Some(upgrade_ok) = self.is_upgrade(header) {
                 if upgrade_ok {
                     debug!("ok upgrade handshake");
                     // For ws we use HTTP1_0 do_read_body_until_closed
@@ -883,6 +982,14 @@ impl HttpSession {
 
     fn init_body_writer(&mut self, header: &ResponseHeader) {
         use http::StatusCode;
+        // A 2xx response to CONNECT establishes a tunnel, so the writer must
+        // be close-delimited even for statuses that are otherwise bodyless,
+        // like 204: everything written after the head is raw tunnel data
+        // (RFC 9110 section 9.3.6).
+        if self.is_connect_tunnel_resp(header) {
+            self.body_writer.init_close_delimited();
+            return;
+        }
         /* the following responses don't have body 204, 304, and HEAD */
         if matches!(
             header.status,
@@ -1068,10 +1175,7 @@ impl HttpSession {
     }
 
     fn get_content_length(&self) -> Result<Option<usize>> {
-        buf_to_content_length(
-            self.get_header(header::CONTENT_LENGTH)
-                .map(|v| v.as_bytes()),
-        )
+        content_length_for_framing(&self.req_header().headers)
     }
 
     fn init_body_reader(&mut self) {
@@ -1082,29 +1186,29 @@ impl HttpSession {
             }
 
             // follow https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
-            let preread_body = self.preread_body.as_ref().unwrap().get(&self.buf[..]);
+            let preread_body = self.preread_body.take().unwrap_or_default();
 
             if self.was_upgraded() {
                 // if upgraded _post_ 101 (and body was not init yet)
                 // treat as upgraded body (pass through until closed)
-                self.body_reader.init_close_delimited(preread_body);
+                self.body_reader.init_close_delimited_owned(preread_body);
             } else if self.is_chunked_encoding() {
                 // if chunked encoding, content-length should be ignored
-                self.body_reader.init_chunked(preread_body);
+                self.body_reader.init_chunked_owned(preread_body);
             } else {
                 // At this point, validate_request() should have already been called,
                 // so get_content_length() should not return an error for invalid values
                 let cl = self.get_content_length().unwrap_or(None);
                 match cl {
                     Some(i) => {
-                        self.body_reader.init_content_length(i, preread_body);
+                        self.body_reader.init_content_length_owned(i, preread_body);
                     }
                     None => {
                         // https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
                         // "Request messages are never close-delimited because they are
                         // always explicitly framed by length or transfer coding, with the absence of
                         // both implying the request ends immediately after the header section."
-                        self.body_reader.init_content_length(0, preread_body);
+                        self.body_reader.init_content_length_owned(0, preread_body);
                     }
                 }
             }
@@ -1197,7 +1301,9 @@ impl HttpSession {
             // `abort_on_close` and the FIN handling above stay untouched
             // — this branch is exclusive to the pipelining case where
             // bytes (not FIN) arrived on the idle poll.
-            if self.pipelining_enabled && self.pipelined_idle_bytes_stashed {
+            if (self.pipelining_enabled && self.pipelined_idle_bytes_stashed)
+                || self.connect_early_bytes_stashed
+            {
                 return std::future::pending().await;
             }
             // XXX: account for upgraded body reader change, if the read half split from the write half
@@ -1222,6 +1328,26 @@ impl HttpSession {
                     // will fail.
                     std::future::pending().await
                 }
+            } else if self.get_method() == Some(&Method::CONNECT) && !self.upgraded {
+                // A client may send tunnel data before the CONNECT response
+                // arrives (RFC 9110 section 9.3.6 lets the client start the
+                // tunnel early). Those bytes are not a pipelined next request,
+                // and must not depend on whether they shared a read with the
+                // head: keep them in overread, where bytes that did share it
+                // already are, so a 2xx serves them first as tunnel data
+                // (`convert_to_close_delimited`). A refused CONNECT closes the
+                // connection instead of parsing them as a request. Checked
+                // before pipelining so they never become a pipelined prefix.
+                //
+                // Initialize the reader first so these bytes land after any
+                // preread ones: with `no_body_expected` it may not be yet, and
+                // initializing later would replace the overread buffer.
+                self.init_body_reader();
+                self.body_reader.push_body_overread(&probe[..read]);
+                self.set_keepalive(None);
+                self.connect_early_bytes_stashed = true;
+                debug!("early CONNECT tunnel bytes stashed as overread ({read} bytes)");
+                std::future::pending().await
             } else if self.pipelining_enabled {
                 // The read bytes are the start of a pipelined next
                 // request on this keep-alive connection (RFC 9112
@@ -2863,6 +2989,274 @@ mod tests_stream {
         assert_eq!(input3, http_stream.get_body(&res));
     }
 
+    #[tokio::test]
+    async fn read_absolute_form_request_target() {
+        init_log();
+        // RFC 9112 §3.2.2: a server MUST accept absolute-form. The target is kept
+        // verbatim, while the Uri exposes only the path component.
+        // §3.2.2 requires Host to match the request-target authority; a mismatch is
+        // rejected by the ingress authority validation, which this fixture is not
+        // exercising.
+        let input = b"GET http://pingora.org:8080/a?q=b HTTP/1.1\r\nHost: pingora.org:8080\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(
+            &b"http://pingora.org:8080/a?q=b"[..],
+            http_stream.get_path()
+        );
+        let uri = &http_stream.req_header().uri;
+        assert_eq!("/a", uri.path());
+        assert_eq!(Some("q=b"), uri.query());
+        // Scheme and authority stay off the Uri so the proxy layer reconciles the
+        // target authority against `Host` from the raw bytes.
+        assert_eq!(None, uri.authority());
+        assert_eq!(None, uri.scheme_str());
+    }
+
+    #[tokio::test]
+    async fn read_absolute_form_request_target_rejects_host_mismatch() {
+        init_log();
+        // The fixture above has to keep `Host` and the request-target authority
+        // consistent to get past ingress validation. Pin the rejection it relies on, so
+        // that agreement stays a deliberate property of the fixture rather than an
+        // assumption that could silently stop holding.
+        let input = b"GET http://pingora.org:8080/a?q=b HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        let err = http_stream.read_request().await.unwrap_err();
+        assert_eq!(&InvalidHTTPHeader, err.etype());
+        // InvalidHTTPHeader covers every authority rejection, so pin the reason as well.
+        assert!(
+            format!("{err}").contains("Host header differs from request-target authority"),
+            "rejected for the wrong reason: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_authority_form_request_target() {
+        init_log();
+        // RFC 9112 §3.2.3: authority-form reaches the tunnel destination verbatim.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(&b"pingora.org:443"[..], http_stream.get_path());
+        assert_eq!(Some(&Method::CONNECT), http_stream.get_method());
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_resp_converts_session_to_tunnel() {
+        init_log();
+        // RFC 9110 §9.3.6: any 2xx to CONNECT means the tunnel is established;
+        // everything after the head is raw tunnel data. Bytes the client
+        // pipelined behind the CONNECT head must be served first.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let pipelined = b"\x16\x03\x01tunnel";
+        let wire = [input.as_slice(), pipelined.as_slice()].concat();
+        let write_expected = format!(
+            "HTTP/1.1 200 OK\r\nDate: {}\r\nConnection: close\r\n\r\n",
+            date::get_cached_date().to_str().unwrap(),
+        );
+        let mock_io = Builder::new()
+            .read(&wire[..])
+            .write(write_expected.as_bytes())
+            .read(b"more tunnel data")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        assert_eq!(Some(&Method::CONNECT), http_stream.get_method());
+        assert!(!http_stream.was_upgraded());
+
+        let response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+
+        // the session is now a raw tunnel
+        assert!(http_stream.was_upgraded());
+        assert_eq!(
+            http_stream.body_reader.body_state,
+            ParseState::UntilClose(0),
+            "body reader should be close-delimited after a 2xx to CONNECT"
+        );
+        // pipelined bytes that arrived with the head are served first
+        let buf = http_stream.read_body_bytes().await.unwrap().unwrap();
+        assert_eq!(buf, pipelined.as_slice());
+        let buf = http_stream.read_body_bytes().await.unwrap().unwrap();
+        assert_eq!(buf, &b"more tunnel data"[..]);
+        // EOF ends the tunnel
+        assert!(http_stream.read_body_bytes().await.unwrap().is_none());
+        assert!(http_stream.is_body_done());
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_resp_after_body_reader_initialized() {
+        init_log();
+        // If the (empty, framed) request body was inspected before the 2xx
+        // was written — e.g. via is_body_done() — the reader must still
+        // convert to tunnel mode and adopt the pipelined overread bytes.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let pipelined = b"tunnel bytes";
+        let wire = [input.as_slice(), pipelined.as_slice()].concat();
+        let mock_io = Builder::new()
+            .read(&wire[..])
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+        // force the framed CL(0) body reader to initialize
+        assert!(http_stream.is_body_done());
+
+        let response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+
+        assert!(http_stream.was_upgraded());
+        let buf = http_stream.read_body_bytes().await.unwrap().unwrap();
+        assert_eq!(buf, pipelined.as_slice());
+        assert!(http_stream.read_body_bytes().await.unwrap().is_none());
+        assert!(http_stream.is_body_done());
+    }
+
+    #[tokio::test]
+    async fn connect_resp_non_success_keeps_framed_session() {
+        init_log();
+        // A non-2xx response to CONNECT denies the tunnel: no session
+        // conversion, the exchange stays an ordinary request/response.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(input)
+            .write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+
+        let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, Some(0)).unwrap();
+        response.append_header(CONTENT_LENGTH, "0").unwrap();
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+
+        assert!(!http_stream.was_upgraded());
+        // the empty request body is done; nothing switched to tunnel mode
+        assert!(http_stream.is_body_done());
+        assert!(http_stream.read_body_bytes().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_204_resp_writes_tunnel_mode() {
+        init_log();
+        // 204 is 2xx: the tunnel is established (RFC 9110 §9.3.6). The writer
+        // must be close-delimited, not CL(0), or tunnel bytes written after
+        // the head would be dropped.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(input)
+            .write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .write(b"tunnel bytes")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+
+        let response = ResponseHeader::build(StatusCode::NO_CONTENT, None).unwrap();
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+
+        assert!(http_stream.was_upgraded());
+        assert_eq!(
+            http_stream.body_writer.body_mode,
+            BodyMode::UntilClose(0),
+            "204 to CONNECT must write the rest of the connection as tunnel data"
+        );
+        // tunnel bytes written downstream pass through unframed
+        http_stream.write_body(b"tunnel bytes").await.unwrap();
+    }
+
+    #[rstest]
+    #[case::content_length(CONTENT_LENGTH, "0")]
+    #[case::transfer_encoding(TRANSFER_ENCODING, "chunked")]
+    #[tokio::test]
+    async fn connect_tunnel_resp_strips_framing_headers(
+        #[case] name: http::header::HeaderName,
+        #[case] value: &'static str,
+    ) {
+        init_log();
+        // RFC 9110 §9.3.6: "A server MUST NOT send any Transfer-Encoding or
+        // Content-Length header fields in a 2xx (Successful) response to
+        // CONNECT." A proxied 2xx can carry either; the head must not.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(input)
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .write(b"tunnel bytes")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+
+        let mut response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        response.insert_header(name, value).unwrap();
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+
+        assert!(http_stream.was_upgraded());
+        assert_eq!(http_stream.body_writer.body_mode, BodyMode::UntilClose(0));
+        // tunnel bytes pass through unframed: no chunk-size line
+        http_stream.write_body(b"tunnel bytes").await.unwrap();
+    }
+
+    #[rstest]
+    #[case::content_length(Some("0"))]
+    #[case::no_content_length(None)]
+    #[tokio::test]
+    async fn connect_tunnel_resp_head_is_flushed(#[case] content_length: Option<&str>) {
+        use crate::protocols::http::v1::test_util::FlushTrackingMock;
+        init_log();
+        // The close-delimited tunnel writer never reports finished(), so the
+        // head must be flushed on its own. Otherwise it sits in the write
+        // buffer: a TLS client waits for the 2xx before it sends a
+        // ClientHello, while the origin waits for the ClientHello.
+        let input = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(input)
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .build();
+        let (flush_mock, flush_count) = FlushTrackingMock::new(mock_io);
+        let mut http_stream = HttpSession::new(Box::new(flush_mock));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+
+        let mut response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        if let Some(cl) = content_length {
+            response.insert_header(CONTENT_LENGTH, cl).unwrap();
+        }
+        let flush_before = FlushTrackingMock::flush_count(&flush_count);
+        http_stream
+            .write_response_header(Box::new(response))
+            .await
+            .unwrap();
+        let flush_after = FlushTrackingMock::flush_count(&flush_count);
+
+        assert!(http_stream.was_upgraded());
+        assert!(
+            flush_after > flush_before,
+            "CONNECT 2xx head must be flushed. Got flush_before={flush_before}, \
+             flush_after={flush_after}"
+        );
+    }
+
     #[test]
     fn escape_illegal() {
         init_log();
@@ -3607,6 +4001,40 @@ mod test_proxy_tasks {
     }
 
     #[tokio::test]
+    async fn test_connect_2xx_with_content_length_flushes() {
+        init_log();
+
+        // A 2xx to CONNECT is a tunnel: Content-Length is stripped (RFC 9110
+        // section 9.3.6) and the close-delimited writer never reports
+        // finished(), so the head must still be flushed.
+        let request = b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+        let expected_header = b"HTTP/1.1 200 OK\r\n\r\n";
+
+        let mock_io = Builder::new().read(request).write(expected_header).build();
+        let (flush_mock, flush_count) = FlushTrackingMock::new(mock_io);
+        let mut http_stream = HttpSession::new(Box::new(flush_mock));
+        http_stream.update_resp_headers = false;
+
+        http_stream.read_request().await.unwrap();
+
+        let mut header = ResponseHeader::build(StatusCode::OK, Some(1)).unwrap();
+        header.insert_header("Content-Length", "0").unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), false));
+
+        let flush_before = FlushTrackingMock::flush_count(&flush_count);
+        let end_stream = http_stream.write_proxy_tasks().await.unwrap();
+        let flush_after = FlushTrackingMock::flush_count(&flush_count);
+
+        assert!(!end_stream, "CONNECT tunnel stays open after the head");
+        assert!(http_stream.was_upgraded());
+        assert!(
+            flush_after > flush_before,
+            "Should flush after writing CONNECT 2xx response header. \
+             Got flush_before={flush_before}, flush_after={flush_after}"
+        );
+    }
+
+    #[tokio::test]
     #[should_panic(
         expected = "Unexpected UpgradedBody task received on un-upgraded downstream session"
     )]
@@ -4285,5 +4713,385 @@ mod test_pipelining {
             .unwrap()
             .expect("pipelined request must parse");
         assert_eq!(b.req_header().uri.path(), "/two");
+    }
+
+    #[tokio::test]
+    async fn bodyless_pipeline_transfers_prefix_without_copying() {
+        init_log();
+        let req1 = b"GET /one HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut prefix = BytesMut::with_capacity(req1.len() + req2.len());
+        prefix.extend_from_slice(req1);
+        prefix.extend_from_slice(req2);
+        let base = prefix.as_ptr();
+
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (_, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ptr(), unsafe { base.add(req1.len()) });
+        assert_eq!(prefix.as_ref(), req2);
+    }
+
+    #[tokio::test]
+    async fn content_length_pipeline_transfers_prefix_without_copying() {
+        init_log();
+        let req1 = b"POST /one HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 4\r\n\r\nbody";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut prefix = BytesMut::with_capacity(req1.len() + req2.len());
+        prefix.extend_from_slice(req1);
+        prefix.extend_from_slice(req2);
+        let base = prefix.as_ptr();
+
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (_, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ptr(), unsafe { base.add(req1.len()) });
+        assert_eq!(prefix.as_ref(), req2);
+    }
+
+    #[tokio::test]
+    async fn chunked_pipeline_with_trailers_transfers_prefix_without_copying() {
+        init_log();
+        let req1 = b"POST /one HTTP/1.1\r\nHost: pingora.org\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Test: one\r\n\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut prefix = BytesMut::with_capacity(req1.len() + req2.len());
+        prefix.extend_from_slice(req1);
+        prefix.extend_from_slice(req2);
+        let base = prefix.as_ptr();
+
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (_, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ptr(), unsafe { base.add(req1.len()) });
+        assert_eq!(prefix.as_ref(), req2);
+    }
+
+    #[tokio::test]
+    async fn escaped_uri_pipeline_does_not_copy_following_requests() {
+        init_log();
+        let req1 = b"GET /one?q=a b HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut prefix = BytesMut::with_capacity(req1.len() + req2.len());
+        prefix.extend_from_slice(req1);
+        prefix.extend_from_slice(req2);
+        let req2_ptr = unsafe { prefix.as_ptr().add(req1.len()) };
+
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+        assert_eq!(session.get_path(), b"/one?q=a%20b");
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (_, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ptr(), req2_ptr);
+        assert_eq!(prefix.as_ref(), req2);
+    }
+
+    /// `do_read_chunked_body` splits the post-last-chunk tail to the front of the body buffer,
+    /// and `do_read_chunked_body_final` may then need several reads to find the end of the
+    /// trailer section. Only the first of those passes may reuse the split buffer; the later
+    /// ones reset it for fresh IO. This drives both passes with a pipelined request behind the
+    /// trailers to prove neither the trailers nor the queued request are lost.
+    #[tokio::test]
+    async fn chunked_trailers_across_reads_keep_pipelined_request() {
+        init_log();
+        let req1_head =
+            b"POST /one HTTP/1.1\r\nHost: pingora.org\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // Ends mid trailer section: the final CRLF that terminates it is still on the wire.
+        let req1_tail = b"1\r\na\r\n0\r\nX-Test: one\r\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut rest = BytesMut::from(&b"\r\n"[..]);
+        rest.extend_from_slice(req2);
+
+        let mut prefix = BytesMut::with_capacity(req1_head.len() + req1_tail.len());
+        prefix.extend_from_slice(req1_head);
+        prefix.extend_from_slice(req1_tail);
+
+        let mock_io = Builder::new().read(&rest).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+        assert_eq!(session.req_header().uri.path(), "/one");
+
+        let mut body = BytesMut::new();
+        while let Some(chunk) = session.read_body_bytes().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body.as_ref(), b"a");
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (stream, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ref(), req2);
+
+        let mut next = HttpSession::new(stream);
+        next.set_pipelining_enabled(true);
+        next.set_pipelined_prefix(prefix);
+        next.read_request()
+            .await
+            .unwrap()
+            .expect("pipelined request must parse");
+        assert_eq!(next.req_header().uri.path(), "/two");
+    }
+
+    /// The URI-escape path detaches everything past the first CRLFCRLF, but httparse also
+    /// accepts bare LF line endings, so the real header can end earlier than that. The detached
+    /// suffix must be stitched back behind the leftover bytes, otherwise the queued request is
+    /// silently dropped (or, worse, mis-attributed) instead of being served.
+    #[tokio::test]
+    async fn escaped_uri_with_bare_lf_keeps_all_pipelined_bytes() {
+        init_log();
+        let req1 = b"GET /one?q=a b HTTP/1.1\nHost: pingora.org\n\n";
+        let req2 = b"GET /two HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let mut prefix = BytesMut::with_capacity(req1.len() + req2.len());
+        prefix.extend_from_slice(req1);
+        prefix.extend_from_slice(req2);
+
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_pipelining_enabled(true);
+        session.set_pipelined_prefix(prefix);
+        session.read_request().await.unwrap();
+        assert_eq!(session.get_path(), b"/one?q=a%20b");
+
+        let reused = session.reuse().await.unwrap().expect("connection reusable");
+        let (stream, prefix) = reused.into_parts();
+        let prefix = prefix.expect("second request remains buffered");
+        assert_eq!(prefix.as_ref(), req2);
+
+        let mut next = HttpSession::new(stream);
+        next.set_pipelining_enabled(true);
+        next.set_pipelined_prefix(prefix);
+        next.read_request()
+            .await
+            .unwrap()
+            .expect("pipelined request must parse");
+        assert_eq!(next.req_header().uri.path(), "/two");
+    }
+
+    #[tokio::test]
+    async fn long_bodyless_pipeline_keeps_one_allocation() {
+        init_log();
+        const REQUESTS: usize = 256;
+        let requests: Vec<_> = (0..REQUESTS)
+            .map(|i| format!("GET /{i} HTTP/1.1\r\nHost: pingora.org\r\n\r\n"))
+            .collect();
+        let mut prefix = BytesMut::with_capacity(requests.iter().map(String::len).sum());
+        for request in &requests {
+            prefix.extend_from_slice(request.as_bytes());
+        }
+        let mut expected_ptr = prefix.as_ptr();
+        let mock_io = Builder::new().build();
+        let mut stream: Stream = Box::new(mock_io);
+
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(prefix.as_ptr(), expected_ptr);
+            let mut session = HttpSession::new(stream);
+            session.set_pipelining_enabled(true);
+            session.set_pipelined_prefix(prefix);
+            session.read_request().await.unwrap();
+            assert_eq!(session.req_header().uri.path(), format!("/{i}"));
+
+            let reused = session.reuse().await.unwrap().expect("connection reusable");
+            let (next_stream, next_prefix) = reused.into_parts();
+            stream = next_stream;
+            expected_ptr = unsafe { expected_ptr.add(request.len()) };
+            prefix = next_prefix.unwrap_or_default();
+        }
+
+        assert!(prefix.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_connect_early_data {
+    //! Tunnel bytes a client sends after a CONNECT head but before the
+    //! response arrives (RFC 9110 section 9.3.6). Whether they share a read
+    //! with the head or arrive in a later one, a 2xx must serve them first as
+    //! tunnel data, and a refusal must close the connection.
+
+    use super::*;
+    use tokio_test::io::Builder;
+
+    const CONNECT_HEAD: &[u8] =
+        b"CONNECT pingora.org:443 HTTP/1.1\r\nHost: pingora.org:443\r\n\r\n";
+
+    /// Poll the proxy's idle read the way the body-pump loop does while it
+    /// waits for the upstream response; it must stay pending.
+    async fn poll_idle_read_pending(s: &mut HttpSession) {
+        let fut = s.read_body_or_idle(true);
+        tokio::pin!(fut);
+        for _ in 0..10 {
+            match futures::poll!(fut.as_mut()) {
+                std::task::Poll::Pending => tokio::task::yield_now().await,
+                std::task::Poll::Ready(res) => {
+                    panic!("idle read during a pending CONNECT must stay pending, got {res:?}")
+                }
+            }
+        }
+    }
+
+    async fn read_tunnel_bytes(s: &mut HttpSession, len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < len {
+            let chunk = s
+                .read_body_bytes()
+                .await
+                .unwrap()
+                .expect("tunnel should have more bytes");
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn early_tunnel_bytes_in_a_second_read_are_served_after_2xx() {
+        // The reviewer's case: head and tunnel bytes in two reads, while the
+        // proxy waits for the upstream response with `read_body_or_idle(true)`.
+        let mock_io = Builder::new()
+            .read(CONNECT_HEAD)
+            .read(b"\x16")
+            .read(b"rest of hello")
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .build();
+        let mut s = HttpSession::new(Box::new(mock_io));
+        s.update_resp_headers = false;
+        s.read_request().await.unwrap();
+        assert!(
+            !s.body_reader.has_bytes_overread(),
+            "precondition: separate reads"
+        );
+
+        poll_idle_read_pending(&mut s).await;
+
+        s.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()))
+            .await
+            .unwrap();
+        assert!(s.was_upgraded());
+        assert_eq!(
+            read_tunnel_bytes(&mut s, 14).await,
+            b"\x16rest of hello",
+            "early bytes come first, then the rest of the stream, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn early_tunnel_bytes_in_the_head_read_are_served_after_2xx() {
+        // Head and tunnel bytes in one read: the bytes are preread with the
+        // head. A later idle read must append after them, not replace them.
+        let mut head_and_bytes = CONNECT_HEAD.to_vec();
+        head_and_bytes.extend_from_slice(b"ab");
+        let mock_io = Builder::new()
+            .read(&head_and_bytes)
+            .read(b"c")
+            .read(b"d")
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .build();
+        let mut s = HttpSession::new(Box::new(mock_io));
+        s.update_resp_headers = false;
+        s.read_request().await.unwrap();
+
+        poll_idle_read_pending(&mut s).await;
+
+        s.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(read_tunnel_bytes(&mut s, 4).await, b"abcd");
+    }
+
+    #[tokio::test]
+    async fn early_tunnel_bytes_close_a_refused_connect() {
+        // A refusal is an ordinary response, and the stashed bytes are tunnel
+        // data, not a next request: the connection must not be reused.
+        let mock_io = Builder::new()
+            .read(CONNECT_HEAD)
+            .read(b"\x16")
+            .write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .build();
+        let mut s = HttpSession::new(Box::new(mock_io));
+        s.update_resp_headers = false;
+        s.read_request().await.unwrap();
+        assert!(
+            s.will_keepalive(),
+            "precondition: HTTP/1.1 defaults to keep-alive"
+        );
+
+        poll_idle_read_pending(&mut s).await;
+        assert!(!s.will_keepalive(), "stashed tunnel bytes disable reuse");
+
+        let mut resp = ResponseHeader::build(403, None).unwrap();
+        resp.insert_header(CONTENT_LENGTH, "0").unwrap();
+        s.write_response_header(Box::new(resp)).await.unwrap();
+        assert!(!s.was_upgraded());
+        assert!(s.reuse().await.unwrap().is_none(), "connection must close");
+    }
+
+    #[tokio::test]
+    async fn same_read_early_bytes_close_a_refused_connect() {
+        // Bytes that share the CONNECT head's read land in overread without
+        // the idle stash. A refusal must still close the connection, or with
+        // pipelining on they would be parsed as the next request.
+        let mut input = CONNECT_HEAD.to_vec();
+        input.extend_from_slice(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
+        let mock_io = Builder::new()
+            .read(&input)
+            .write(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            .build();
+        let mut s = HttpSession::new(Box::new(mock_io));
+        s.set_pipelining_enabled(true);
+        s.update_resp_headers = false;
+        s.read_request().await.unwrap();
+
+        let mut resp = ResponseHeader::build(407, None).unwrap();
+        resp.insert_header(CONTENT_LENGTH, "0").unwrap();
+        s.write_response_header(Box::new(resp)).await.unwrap();
+        assert!(!s.was_upgraded());
+        assert!(!s.will_keepalive(), "a refused CONNECT disables reuse");
+        assert!(s.reuse().await.unwrap().is_none(), "connection must close");
+    }
+
+    #[tokio::test]
+    async fn early_tunnel_bytes_are_not_a_pipelined_request() {
+        // With pipelining on, bytes after a CONNECT head still belong to the
+        // tunnel, not to a pipelined next request.
+        let mock_io = Builder::new()
+            .read(CONNECT_HEAD)
+            .read(b"G")
+            .write(b"HTTP/1.1 200 OK\r\n\r\n")
+            .build();
+        let mut s = HttpSession::new(Box::new(mock_io));
+        s.set_pipelining_enabled(true);
+        s.update_resp_headers = false;
+        s.read_request().await.unwrap();
+
+        poll_idle_read_pending(&mut s).await;
+        assert!(!s.pipelined_idle_bytes_stashed);
+
+        s.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(read_tunnel_bytes(&mut s, 1).await, b"G");
     }
 }

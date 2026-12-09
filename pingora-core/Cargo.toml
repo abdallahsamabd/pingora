@@ -1,6 +1,6 @@
 [package]
 name = "quixotic-plecostomus-core"
-version = "0.8.2"
+version = "0.11.4"
 authors = ["Yuchen Wu <yuchen@cloudflare.com>"]
 license = "Apache-2.0"
 edition = "2021"
@@ -19,18 +19,19 @@ name = "pingora_core"
 path = "src/lib.rs"
 
 [dependencies]
-pingora-runtime = { version = "0.8.2", path = "../pingora-runtime", package = "quixotic-plecostomus-runtime" }
-pingora-openssl = { version = "0.8.2", path = "../pingora-openssl", optional = true, package = "quixotic-plecostomus-openssl" }
-pingora-boringssl = { version = "0.8.2", path = "../pingora-boringssl", optional = true, package = "quixotic-plecostomus-boringssl" }
-pingora-pool = { version = "0.8.2", path = "../pingora-pool", package = "quixotic-plecostomus-pool" }
-pingora-error = { version = "0.8.2", path = "../pingora-error", package = "quixotic-plecostomus-error" }
-pingora-timeout = { version = "0.8.2", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
-pingora-http = { version = "0.8.2", path = "../pingora-http", package = "quixotic-plecostomus-http" }
-pingora-rustls = { version = "0.8.2", path = "../pingora-rustls", optional = true, package = "quixotic-plecostomus-rustls" }
-pingora-s2n = { version = "0.8.2", path = "../pingora-s2n", optional = true, package = "quixotic-plecostomus-s2n" }
+pingora-runtime = { version = "0.11.4", path = "../pingora-runtime", package = "quixotic-plecostomus-runtime" }
+pingora-openssl = { version = "0.11.4", path = "../pingora-openssl", optional = true, package = "quixotic-plecostomus-openssl" }
+pingora-boringssl = { version = "0.11.4", path = "../pingora-boringssl", optional = true, package = "quixotic-plecostomus-boringssl" }
+pingora-pool = { version = "0.11.4", path = "../pingora-pool", package = "quixotic-plecostomus-pool" }
+pingora-error = { version = "0.11.4", path = "../pingora-error", package = "quixotic-plecostomus-error" }
+pingora-timeout = { version = "0.11.4", path = "../pingora-timeout", package = "quixotic-plecostomus-timeout" }
+pingora-http = { version = "0.11.4", path = "../pingora-http", package = "quixotic-plecostomus-http" }
+pingora-rustls = { version = "0.11.4", path = "../pingora-rustls", optional = true, package = "quixotic-plecostomus-rustls" }
+pingora-s2n = { version = "0.11.4", path = "../pingora-s2n", optional = true, package = "quixotic-plecostomus-s2n" }
 bstr = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true, optional = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 httparse = { workspace = true }
@@ -38,15 +39,14 @@ bytes = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
 h2 = { workspace = true }
-derivative.workspace = true
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 once_cell = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_yaml = "0.9"
-strum = "0.26.2"
-strum_macros = "0.26.2"
-libc = "0.2.70"
-chrono = { version = "~0.4.31", features = ["alloc"], default-features = false }
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+strum = "0.26.3"
+strum_macros = "0.26.4"
+libc = "0.2.189"
+chrono = { version = "~0.4.45", features = ["alloc"], default-features = false }
 sentry = { version = "0.36", features = [
     "backtrace",
     "contexts",
@@ -55,12 +55,12 @@ sentry = { version = "0.36", features = [
     "rustls",
 ], default-features = false, optional = true }
 regex = "1"
-percent-encoding = "2.1"
+percent-encoding = "2.3"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
 socket2 = { version = ">=0.4, <1.0.0", features = ["all"] }
 flate2 = { version = "1", features = ["zlib-ng"], default-features = false }
 sfv = "0.10.4"
-rand = "0.8"
+rand = "0.10"
 ahash = { workspace = true }
 unicase = "2"
 brotli = "3"
@@ -68,20 +68,21 @@ openssl-probe = "0.1.6"
 tokio-test = "0.4"
 zstd = "0"
 httpdate = "1"
-x509-parser = { version = "0.16.0", optional = true }
-ouroboros = { version = "0.18.4", optional = true }
+x509-parser = { version = "0.18.1", optional = true }
+ouroboros = { version = "0.18.5", optional = true }
 lru = { workspace = true, optional = true }
 daggy = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 flurry = "0.5"
 daemonix = "0.1.0"
-nix = { version = "~0.31.1", features = ["socket", "net", "fs", "uio"] }
+nix = { version = "~0.31.3", features = ["socket", "net", "fs", "uio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59.0", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+criterion = { version = "0.7", features = ["async_tokio"] }
 h2 = { workspace = true, features = ["unstable"] }
 tokio-stream = { version = "0.1", features = ["full"] }
 env_logger = "0.11"
@@ -90,14 +91,42 @@ reqwest = { version = "0.12", features = [
     "http2",
 ], default-features = false }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
 rstest = "0.23.0"
-rustls = "0.23"
+# Tests need a CryptoProvider of their own. Pingora installs none — that is
+# the application's choice — so `aws_lc_rs` is selected here purely to give the
+# test process something to install. It is a dev-dependency feature and does
+# not reach the shipped library. `custom-provider` (set by pingora-rustls)
+# still suppresses any implicit fallback, so tests must install explicitly.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "logging",
+    "std",
+    "tls12",
+] }
+# To run these tests against an OpenSSL-backed provider instead, swap the
+# provider feature above for the crate below and change the install call in
+# `test_crypto::install()` and `tests/utils/mod.rs` to `rustls_openssl::default_provider()`.
+#
+# Verified working 2026-09-21 against the `fix/fips-self-report` branch of
+# rustls-openssl: the full suite passes identically, and the test binaries
+# link /lib64/libcrypto.so.3. Not enabled by default because it would make
+# `cargo test` require system OpenSSL for every contributor, to cover a
+# provider this crate is deliberately agnostic about.
+#
+# rustls-openssl = "0.4"                                    # published
+# rustls-openssl = { path = "../../rustls-openssl-fips" }   # local FIPS patches
+
+
+[[bench]]
+name = "h1_pipelining"
+harness = false
 
 [target.'cfg(unix)'.dev-dependencies]
 hyperlocal = "0.9"
-jemallocator = "0.5"
+# Match foundations' allocator so workspace all-features tests link one jemalloc.
+jemallocator = { package = "tikv-jemallocator", version = "0.6" }
 
 [features]
 default = []
@@ -111,6 +140,6 @@ rustls = ["pingora-rustls", "any_tls", "dep:x509-parser", "ouroboros"]
 s2n = ["pingora-s2n", "any_tls", "dep:x509-parser", "ouroboros", "lru"]
 patched_http1 = ["pingora-http/patched_http1"]
 openssl_derived = ["any_tls"]
-any_tls = []
+any_tls = ["dep:tokio-util"]
 sentry = ["dep:sentry"]
 connection_filter = []

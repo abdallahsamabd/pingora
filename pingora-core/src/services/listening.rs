@@ -25,6 +25,7 @@ use crate::listeners::AcceptAllFilter;
 use crate::listeners::{
     ConnectionFilter, ListenerConfig, Listeners, ServerAddress, TcpSocketOptions, TransportStack,
 };
+use crate::protocols::http::custom::server::Session as CustomServerSession;
 use crate::protocols::Stream;
 #[cfg(unix)]
 use crate::server::ListenFds;
@@ -33,10 +34,12 @@ use crate::services::Service as ServiceTrait;
 
 use async_trait::async_trait;
 use log::{debug, error, info};
-use pingora_error::Result;
+use pingora_error::{Error, Result};
 use pingora_runtime::current_handle;
 use pingora_timeout::timeout;
 use std::fs::Permissions;
+use std::io::ErrorKind;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,10 +47,14 @@ use std::time::Duration;
 pub type RuntimeOptsOverride = Arc<dyn Fn(&RuntimeOpts) -> Option<RuntimeOpts> + Send + Sync>;
 
 /// The type of service that is associated with a list of listening endpoints and a particular application
-pub struct Service<A> {
+pub struct Service<A, DS = ()>
+where
+    DS: CustomServerSession,
+{
     name: String,
     listeners: Listeners,
     app_logic: Option<A>,
+    _custom_session: PhantomData<fn() -> DS>,
     /// The number of preferred threads. `None` to follow global setting.
     pub threads: Option<usize>,
     runtime_opts_override: Option<RuntimeOptsOverride>,
@@ -55,13 +62,17 @@ pub struct Service<A> {
     connection_filter: Arc<dyn ConnectionFilter>,
 }
 
-impl<A> Service<A> {
-    /// Create a new [`Service`] with the given application (see [`crate::apps`]).
-    pub fn new(name: String, app_logic: A) -> Self {
+impl<A, DS> Service<A, DS>
+where
+    DS: CustomServerSession,
+{
+    /// Create a new [`Service`] with a concrete custom downstream session type.
+    pub fn new_with_custom_session(name: String, app_logic: A) -> Self {
         Service {
             name,
             listeners: Listeners::new(),
             app_logic: Some(app_logic),
+            _custom_session: PhantomData,
             threads: None,
             runtime_opts_override: None,
             #[cfg(feature = "connection_filter")]
@@ -69,13 +80,17 @@ impl<A> Service<A> {
         }
     }
 
-    /// Create a new [`Service`] with the given application (see [`crate::apps`]) and the given
-    /// [`Listeners`].
-    pub fn with_listeners(name: String, listeners: Listeners, app_logic: A) -> Self {
+    /// Create a new [`Service`] with listeners and a concrete custom downstream session type.
+    pub fn with_listeners_and_custom_session(
+        name: String,
+        listeners: Listeners,
+        app_logic: A,
+    ) -> Self {
         Service {
             name,
             listeners,
             app_logic: Some(app_logic),
+            _custom_session: PhantomData,
             threads: None,
             runtime_opts_override: None,
             #[cfg(feature = "connection_filter")]
@@ -187,7 +202,24 @@ impl<A> Service<A> {
     }
 }
 
-impl<A: ServerApp + Send + Sync + 'static> Service<A> {
+impl<A> Service<A, ()> {
+    /// Create a new [`Service`] with the given application (see [`crate::apps`]).
+    pub fn new(name: String, app_logic: A) -> Self {
+        Self::new_with_custom_session(name, app_logic)
+    }
+
+    /// Create a new [`Service`] with the given application (see [`crate::apps`]) and the given
+    /// [`Listeners`].
+    pub fn with_listeners(name: String, listeners: Listeners, app_logic: A) -> Self {
+        Self::with_listeners_and_custom_session(name, listeners, app_logic)
+    }
+}
+
+impl<A, DS> Service<A, DS>
+where
+    A: ServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
     pub async fn handle_event(event: Stream, app_logic: Arc<A>, shutdown: ShutdownWatch) {
         debug!("new event!");
         let mut reuse_event = app_logic.process_new(event, &shutdown).await;
@@ -237,7 +269,16 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                                     Ok(io) => Self::handle_event(io, app, shutdown).await,
                                     Err(e) => {
                                         // TODO: Maybe IOApp trait needs a fn to handle/filter out this error
-                                        if let Some(addr) = peer_addr {
+                                        if handshake_was_abandoned(&e) {
+                                            if let Some(addr) = peer_addr {
+                                                debug!(
+                                                    "Downstream handshake abandoned by {}: {e}",
+                                                    addr
+                                                );
+                                            } else {
+                                                debug!("Downstream handshake abandoned: {e}");
+                                            }
+                                        } else if let Some(addr) = peer_addr {
                                             error!("Downstream handshake error from {}: {e}", addr);
                                         } else {
                                             error!("Downstream handshake error: {e}");
@@ -275,7 +316,11 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
 }
 
 #[async_trait]
-impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
+impl<A, DS> ServiceTrait for Service<A, DS>
+where
+    A: ServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
     async fn start_service(
         &mut self,
         #[cfg(unix)] fds: Option<ListenFds>,
@@ -331,5 +376,99 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
         self.runtime_opts_override
             .as_ref()
             .and_then(|override_fn| override_fn(global))
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        Some(self.listeners.addresses())
+    }
+
+    fn is_listening(&self) -> bool {
+        true
+    }
+}
+
+/// Whether a failed downstream handshake only means the client went away.
+///
+/// TCP health checks (Kubernetes probes, load balancers) and port scanners
+/// connect to a TLS listener and hang up without ever sending a ClientHello.
+/// That fails the handshake with an [`ErrorKind::UnexpectedEof`] at the bottom
+/// of the error chain, and a client that resets or aborts the connection
+/// shows up as [`ErrorKind::ConnectionReset`], [`ErrorKind::ConnectionAborted`]
+/// or [`ErrorKind::BrokenPipe`]. None of those deserve an error log line every
+/// few seconds. Anything else, such as a TLS protocol error, a received alert,
+/// or a missing client certificate, is a real failure.
+///
+/// Only the rustls backend keeps the [`std::io::Error`] as the root cause of a
+/// handshake error. The boringssl, openssl and s2n backends still flatten it
+/// into the error's context, so their TLS failures always count as real.
+///
+/// Known limitation: a client that rejects the server certificate and hangs up
+/// without sending an alert looks exactly like a health check, so it is counted
+/// as abandoned too.
+pub(crate) fn handshake_was_abandoned(e: &Error) -> bool {
+    e.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora_error::ErrorType::TLSHandshakeFailure;
+    use std::io;
+
+    /// A handshake error shaped the way the rustls accept path builds one.
+    fn handshake_error(kind: ErrorKind) -> Box<Error> {
+        let io_err = io::Error::new(kind, "handshake io error");
+        let inner = Error::because(TLSHandshakeFailure, "tls connect error", io_err);
+        Error::because(TLSHandshakeFailure, "TLS accept() failed", inner)
+    }
+
+    #[test]
+    fn test_client_going_away_is_abandoned() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(handshake_was_abandoned(&handshake_error(kind)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_real_failures_are_not_abandoned() {
+        // InvalidData is what tokio-rustls reports for a protocol error, a
+        // received alert, or a rejected client certificate.
+        for kind in [
+            ErrorKind::InvalidData,
+            ErrorKind::TimedOut,
+            ErrorKind::PermissionDenied,
+            ErrorKind::WriteZero,
+            ErrorKind::Other,
+        ] {
+            assert!(!handshake_was_abandoned(&handshake_error(kind)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_error_without_io_cause_is_not_abandoned() {
+        // The cause flattened into the context, as the other TLS backends do.
+        let flattened = Error::explain(
+            TLSHandshakeFailure,
+            "TLS accept() failed: tls handshake eof",
+        );
+        assert!(!handshake_was_abandoned(&flattened), "{flattened}");
+
+        let not_io = Error::because(TLSHandshakeFailure, "TLS accept() failed", std::fmt::Error);
+        assert!(!handshake_was_abandoned(&not_io), "{not_io}");
     }
 }
